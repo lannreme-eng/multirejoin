@@ -43,10 +43,11 @@ G, Y, R, C, W = "\033[92m", "\033[93m", "\033[91m", "\033[96m", "\033[0m"
 
 # === HELPER SHELL ===
 def run_rc(cmd, timeout=25):
-    """Kembalikan (returncode, output). Aman dari hang."""
+    """Kembalikan (returncode, output). Aman dari hang & karakter aneh."""
     try:
         res = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, timeout=timeout)
+                             stderr=subprocess.STDOUT, text=True,
+                             errors="replace", timeout=timeout)
         return res.returncode, (res.stdout or "").strip()
     except subprocess.TimeoutExpired:
         return 124, "timeout"
@@ -54,13 +55,24 @@ def run_rc(cmd, timeout=25):
         return 1, str(e)
 
 
-def run_cmd(cmd):
-    return run_rc(cmd)[1]
+def run_cmd(cmd, timeout=25):
+    return run_rc(cmd, timeout)[1]
 
 
 def get_sdk():
     out = run_cmd("getprop ro.build.version.sdk")
     return int(out) if out.isdigit() else 30
+
+
+_WM_SUPPORTED = None
+
+
+def supports_windowing_mode():
+    """Cek apakah 'am start' di ROM ini mengenal --windowingMode."""
+    global _WM_SUPPORTED
+    if _WM_SUPPORTED is None:
+        _WM_SUPPORTED = "windowingMode" in run_cmd("am help 2>&1")
+    return _WM_SUPPORTED
 
 
 def am_failed(out):
@@ -250,7 +262,7 @@ def detect_roblox_packages():
 def install_apk_and_detect_pkg(apk_path, label):
     before = get_installed_packages()
     log("INFO", f"Menginstal {label}...")
-    res = run_cmd(f'pm install -r -g "{apk_path}"')
+    res = run_cmd(f'pm install -r -g "{apk_path}"', timeout=180)
     if "Success" not in res:
         log("ERR", f"Gagal instal {label}: {res}")
         return None
@@ -283,7 +295,7 @@ def get_launcher_activity(pkg):
             line = line.strip()
             if line.startswith(pkg + "/"):
                 return line
-    out = run_cmd(f"dumpsys package {pkg}")
+    out = run_cmd(f"dumpsys package {pkg}", timeout=40)
     idx = out.find("android.intent.action.MAIN:")
     if idx != -1:
         m = re.search(rf"{re.escape(pkg)}/[\w.$]+", out[idx:])
@@ -301,7 +313,7 @@ def enable_freeform_mode():
 
 
 def get_active_display_size():
-    disp = run_cmd("dumpsys window displays")
+    disp = run_cmd("dumpsys window displays", timeout=40)
     m = re.search(r"cur=(\d+)x(\d+)", disp)
     if m:
         return int(m.group(1)), int(m.group(2))
@@ -338,17 +350,31 @@ TASK_PATTERNS = [
     (re.compile(r"Task(?:Record)?\{[0-9a-f]+ #(\d+)[^}]*?\bA=(?:\d+:)?([\w.]+)"), 1, 2),
 ]
 
+TASK_SOURCES = (
+    "am stack list",
+    "dumpsys activity activities",
+    "dumpsys activity recents",
+    "dumpsys window windows",
+)
+
 
 def get_task_id(pkg):
-    for cmd in ("am stack list", "dumpsys activity activities"):
-        out = run_cmd(cmd)
-        found = []
+    for cmd in TASK_SOURCES:
+        out = run_cmd(cmd, timeout=40)
+        ids = []
         for rx, g_id, g_pkg in TASK_PATTERNS:
             for m in rx.finditer(out):
                 if m.group(g_pkg) == pkg:
-                    found.append(int(m.group(g_id)))
-        if found:
-            return str(max(found))
+                    ids.append(int(m.group(g_id)))
+        if ids:
+            return str(max(ids))
+
+    # Format "dumpsys activity top": TASK <nama> id=N ... ACTIVITY pkg/cls
+    out = run_cmd("dumpsys activity top", timeout=40)
+    for block in re.split(r"(?m)^\s*TASK\s", out)[1:]:
+        m = re.match(r"(?:\d+:)?\S+\s+id=(\d+)", block)
+        if m and re.search(rf"ACTIVITY {re.escape(pkg)}/", block):
+            return m.group(1)
     return None
 
 
@@ -356,6 +382,20 @@ def get_task_bounds(tid):
     out = run_cmd("am stack list")
     m = re.search(rf"taskId={tid}:.*?bounds=\[(\d+),(\d+)\]\[(\d+),(\d+)\]", out)
     return tuple(int(v) for v in m.groups()) if m else None
+
+
+def debug_task_lookup(pkg):
+    """Tampilkan info singkat supaya mudah di-screenshot kalau task tidak ketemu."""
+    rel = run_cmd("getprop ro.build.version.release")
+    log("WARN", f"DEBUG Android {rel} (SDK {get_sdk()}) | windowingMode: {supports_windowing_mode()}")
+    for cmd in ("dumpsys activity activities", "am stack list"):
+        out = run_cmd(cmd, timeout=40)
+        lines = [l.strip() for l in out.splitlines() if pkg in l][:3]
+        log("WARN", f"DEBUG {cmd}: {len(out)} karakter, {len(lines)} baris cocok")
+        for l in lines:
+            print("   " + l[:150])
+        if not lines:
+            print("   " + out[:150].replace("\n", " "))
 
 
 def is_process_alive(pkg):
@@ -386,7 +426,7 @@ def wait_process(pkg, timeout=15):
     return False
 
 
-def wait_for_task(pkg, timeout=20):
+def wait_for_task(pkg, timeout=15):
     end = time.time() + timeout
     while time.time() < end:
         if is_process_alive(pkg):
@@ -397,13 +437,15 @@ def wait_for_task(pkg, timeout=20):
     return None
 
 
-def resize_task_window(pkg, bounds):
+def resize_task_window(pkg, bounds, wait=15, debug=True):
     x1, y1, x2, y2 = bounds
-    tid = wait_for_task(pkg)
+    tid = wait_for_task(pkg, timeout=wait)
     if not tid:
         log("WARN", f"Task {pkg} tidak ditemukan, resize dilewati.")
+        if debug:
+            debug_task_lookup(pkg)
         return False
-    b = None
+    b, out = None, ""
     for _ in range(3):
         out = run_cmd(f"am task resize {tid} {x1} {y1} {x2} {y2}")
         if am_failed(out):
@@ -416,8 +458,7 @@ def resize_task_window(pkg, bounds):
             continue
         if all(abs(b[i] - bounds[i]) <= 6 for i in range(4)):
             return True
-    log("WARN", f"{pkg}: bounds sekarang {b}, target {bounds}. "
-                "Kemungkinan freeform belum aktif (coba restart cloud phone sekali).")
+    log("WARN", f"{pkg}: task {tid}, bounds {b}, target {bounds}. Output: {out[:100] or '-'}")
     return False
 
 
@@ -433,7 +474,8 @@ def launch_app(pkg, deep_link, freeform):
             attempts.append((f"{base} -n {act}", False))
     if act:
         attempts.append((f"am start --user 0 {wm}-n {act}", True))
-    attempts.append((f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1", True))
+    if run_cmd("command -v monkey"):
+        attempts.append((f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1", True))
 
     for cmd, plain in attempts:
         rc, out = run_rc(cmd)
@@ -455,7 +497,7 @@ def open_and_tile_roblox(pkg, bounds, deep_link=None, force_restart=False):
         run_cmd(f"am force-stop {pkg}")
         time.sleep(1.5)
 
-    freeform = get_sdk() >= 26
+    freeform = supports_windowing_mode()
     ok = launch_app(pkg, deep_link, freeform)
     if not ok and freeform:
         ok = launch_app(pkg, deep_link, False)
@@ -577,7 +619,7 @@ def menu_open_tile_only(cfg):
         time.sleep(LAUNCH_DELAY)
 
     for idx, pkg in enumerate(pkgs):
-        resize_task_window(pkg, slots[idx])
+        resize_task_window(pkg, slots[idx], wait=3, debug=False)
 
     log("OK", "Proses buka & rapikan selesai. Silakan buat/login akun manual.")
     input("\nTekan Enter untuk kembali ke menu...")
@@ -678,7 +720,7 @@ def menu_start_rejoin(cfg):
         time.sleep(LAUNCH_DELAY)
 
     for idx, pkg in enumerate(pkgs):
-        resize_task_window(pkg, slots[idx])
+        resize_task_window(pkg, slots[idx], wait=3, debug=False)
 
     try:
         while True:
