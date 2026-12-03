@@ -7,8 +7,7 @@ multirejoin_setup() {
     local GH_BRANCH="main"
     local RAW="https://raw.githubusercontent.com/${GH_USER}/${GH_REPO}/${GH_BRANCH}"
     local DEST_DIR="/sdcard/Download"
-    local DEST="${DEST_DIR}/multirejoin.py"
-    local TMP="${TMPDIR:-$PREFIX/tmp}/multirejoin.py.$$"
+    local TMPD="${TMPDIR:-$PREFIX/tmp}"
 
     echo "== Setup MultiRejoin =="
 
@@ -24,6 +23,7 @@ multirejoin_setup() {
     fi
 
     # 2. Dependensi
+    local bin
     for bin in python curl; do
         if ! command -v "$bin" >/dev/null 2>&1; then
             echo "[*] Memasang $bin..."
@@ -31,33 +31,42 @@ multirejoin_setup() {
         fi
     done
 
-    # 3. Unduh (anti-cache)
-    echo "[*] Mengunduh multirejoin.py..."
-    mkdir -p "$(dirname "$TMP")"
-    if ! curl -fsSL "${RAW}/multirejoin.py?t=$(date +%s)" -o "$TMP"; then
-        echo "[!] Gagal mengunduh. Pastikan repo Public dan nama file benar."
-        rm -f "$TMP"
-        return 1
-    fi
+    # 3. Unduh & validasi (deltascript.py bersifat opsional)
+    mkdir -p "$TMPD"
+    local f TMP
+    for f in multirejoin.py deltascript.py; do
+        TMP="${TMPD}/${f}.$$"
+        echo "[*] Mengunduh ${f}..."
+        if ! curl -fsSL "${RAW}/${f}?t=$(date +%s)" -o "$TMP"; then
+            echo "[!] Gagal mengunduh ${f}. Pastikan repo Public dan nama file benar."
+            rm -f "$TMP"
+            [ "$f" = "multirejoin.py" ] && return 1
+            continue
+        fi
+        if ! grep -q "def main" "$TMP" || \
+           ! python -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$TMP" 2>/dev/null; then
+            echo "[!] ${f} yang terunduh tidak valid."
+            rm -f "$TMP"
+            [ "$f" = "multirejoin.py" ] && return 1
+            continue
+        fi
+        cp "$TMP" "${DEST_DIR}/${f}" && rm -f "$TMP"
+        echo "[OK] ${f} -> ${DEST_DIR}/${f}"
+    done
 
-    # 4. Validasi isi file
-    if ! grep -q "def main" "$TMP" || \
-       ! python -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$TMP" 2>/dev/null; then
-        echo "[!] File yang terunduh tidak valid."
-        rm -f "$TMP"
-        return 1
-    fi
-    cp "$TMP" "$DEST" && rm -f "$TMP"
-
-    # 5. Shortcut perintah 'rejoin'
+    # 4. Perintah pintas
     printf '%s\n' \
         '#!/data/data/com.termux/files/usr/bin/bash' \
         'su -c "export PATH=$PATH:/data/data/com.termux/files/usr/bin && export TERM=xterm-256color && cd /sdcard/Download && python multirejoin.py"' \
         > "$PREFIX/bin/rejoin"
-    chmod +x "$PREFIX/bin/rejoin"
+    printf '%s\n' \
+        '#!/data/data/com.termux/files/usr/bin/bash' \
+        'su -c "export PATH=$PATH:/data/data/com.termux/files/usr/bin && export TERM=xterm-256color && cd /sdcard/Download && python deltascript.py"' \
+        > "$PREFIX/bin/deltascript"
+    chmod +x "$PREFIX/bin/rejoin" "$PREFIX/bin/deltascript"
 
-    echo "[OK] Terpasang di: $DEST"
-    echo "[OK] Jalankan dengan mengetik: rejoin"
+    echo "[OK] Ketik: rejoin        -> tools auto rejoin"
+    echo "[OK] Ketik: deltascript   -> pasang script ke folder Delta"
 }
 
 multirejoin_setup
