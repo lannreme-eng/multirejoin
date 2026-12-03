@@ -40,12 +40,32 @@ EXCLUDED_PKGS = {
 
 G, Y, R, C, W = "\033[92m", "\033[93m", "\033[91m", "\033[96m", "\033[0m"
 
+SYS_PATH = "/system/bin:/system/xbin:/vendor/bin:/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin"
+
 
 # === HELPER SHELL ===
+def sys_env():
+    """Environment bersih untuk perintah sistem Android (tanpa PATH/library Termux)."""
+    env = {
+        "PATH": SYS_PATH,
+        "ANDROID_ROOT": os.environ.get("ANDROID_ROOT", "/system"),
+        "ANDROID_DATA": os.environ.get("ANDROID_DATA", "/data"),
+        "HOME": "/data/local/tmp",
+        "TERM": "xterm",
+    }
+    for k in ("ANDROID_RUNTIME_ROOT", "ANDROID_ART_ROOT", "ANDROID_I18N_ROOT",
+              "ANDROID_TZDATA_ROOT", "ANDROID_STORAGE", "EXTERNAL_STORAGE",
+              "BOOTCLASSPATH", "DEX2OATBOOTCLASSPATH", "SYSTEMSERVERCLASSPATH"):
+        if os.environ.get(k):
+            env[k] = os.environ[k]
+    return env
+
+
 def run_rc(cmd, timeout=25):
-    """Kembalikan (returncode, output). Aman dari hang & karakter aneh."""
+    """Kembalikan (returncode, output). Memakai shell & PATH sistem Android."""
     try:
-        res = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE,
+        res = subprocess.run(cmd, shell=True, executable="/system/bin/sh",
+                             env=sys_env(), stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True,
                              errors="replace", timeout=timeout)
         return res.returncode, (res.stdout or "").strip()
@@ -68,10 +88,10 @@ _WM_SUPPORTED = None
 
 
 def supports_windowing_mode():
-    """Cek apakah 'am start' di ROM ini mengenal --windowingMode."""
+    """Android 10+ mendukung 'am start --windowingMode'."""
     global _WM_SUPPORTED
     if _WM_SUPPORTED is None:
-        _WM_SUPPORTED = "windowingMode" in run_cmd("am help 2>&1")
+        _WM_SUPPORTED = get_sdk() >= 29 or "windowingMode" in run_cmd("am help 2>&1")
     return _WM_SUPPORTED
 
 
@@ -388,6 +408,7 @@ def debug_task_lookup(pkg):
     """Tampilkan info singkat supaya mudah di-screenshot kalau task tidak ketemu."""
     rel = run_cmd("getprop ro.build.version.release")
     log("WARN", f"DEBUG Android {rel} (SDK {get_sdk()}) | windowingMode: {supports_windowing_mode()}")
+    log("WARN", f"DEBUG am = {run_cmd('command -v am')}")
     for cmd in ("dumpsys activity activities", "am stack list"):
         out = run_cmd(cmd, timeout=40)
         lines = [l.strip() for l in out.splitlines() if pkg in l][:3]
