@@ -18,8 +18,11 @@ DEFAULT_LAUNCHER_URL = "https://gofile.io/d/c06000ca-1f3e-4e70-9a67-8a2b2b373b5f
 CONFIG_FILE = "/sdcard/Download/multirejoin_config.json"
 USER_AGENT = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"
 CHECK_INTERVAL = 6
-LAUNCH_DELAY = 5
+LAUNCH_DELAY = 3      # jeda tambahan antar jendela
+SETTLE_DELAY = 10     # tunggu aplikasi stabil setelah tampil (naikkan jika HP lambat)
 SIDEBAR_MARGIN = 0
+
+SAFE_AREA = None      # (kiri, atas, kanan, bawah) - diisi otomatis saat merapikan
 
 DISCONNECT_KEYWORDS = [
     "Disconnected",
@@ -342,25 +345,28 @@ def get_active_display_size():
     return (int(match[-1][0]), int(match[-1][1])) if match else (1280, 720)
 
 
-def get_screen_slots():
+def default_area():
     width, height = get_active_display_size()
-    if width > height:
-        # Landscape: bagi 3 kolom kiri-tengah-kanan
-        usable_w = width - SIDEBAR_MARGIN
-        w_third = usable_w // 3
-        return [
-            (SIDEBAR_MARGIN, 0, SIDEBAR_MARGIN + w_third, height),
-            (SIDEBAR_MARGIN + w_third, 0, SIDEBAR_MARGIN + (w_third * 2), height),
-            (SIDEBAR_MARGIN + (w_third * 2), 0, width, height),
-        ]
-    else:
-        # Portrait: bagi 3 baris atas-tengah-bawah
-        h_third = height // 3
-        return [
-            (0, 0, width, h_third),
-            (0, h_third, width, h_third * 2),
-            (0, h_third * 2, width, height),
-        ]
+    return (SIDEBAR_MARGIN, 0, width, height)
+
+
+def build_slots(area):
+    """Bagi area menjadi 3 bagian sama besar, tidak saling menimpa."""
+    l, t, r, b = area
+    w, h = r - l, b - t
+    if w > h:
+        # Landscape: 3 kolom kiri-tengah-kanan
+        step = w // 3
+        cuts = [l, l + step, l + 2 * step, r]
+        return [(cuts[i], t, cuts[i + 1], b) for i in range(3)]
+    # Portrait: 3 baris atas-tengah-bawah
+    step = h // 3
+    cuts = [t, t + step, t + 2 * step, b]
+    return [(l, cuts[i], r, cuts[i + 1]) for i in range(3)]
+
+
+def get_screen_slots():
+    return build_slots(SAFE_AREA or default_area())
 
 
 # (regex, indeks_grup_task_id, indeks_grup_package)
@@ -458,6 +464,19 @@ def wait_for_task(pkg, timeout=15):
     return None
 
 
+def wait_ready(pkg, timeout=45):
+    """Tunggu sampai aplikasi benar-benar tampil, lalu beri jeda supaya stabil."""
+    end = time.time() + timeout
+    pat = re.compile(rf"[Rr]esumedActivity[^\n]*\b{re.escape(pkg)}/")
+    while time.time() < end:
+        if is_process_alive(pkg):
+            out = run_cmd("dumpsys activity activities", timeout=40)
+            if pat.search(out):
+                break
+        time.sleep(2)
+    time.sleep(SETTLE_DELAY)
+
+
 def resize_task_window(pkg, bounds, wait=15, debug=True):
     x1, y1, x2, y2 = bounds
     tid = wait_for_task(pkg, timeout=wait)
@@ -471,16 +490,64 @@ def resize_task_window(pkg, bounds, wait=15, debug=True):
         out = run_cmd(f"am task resize {tid} {x1} {y1} {x2} {y2}")
         if am_failed(out):
             out = run_cmd(f"am task resize {tid} {x1},{y1},{x2},{y2}")
-        time.sleep(0.8)
+        time.sleep(1.2)
         b = get_task_bounds(tid)
         if b is None:
             if not am_failed(out):
                 return True  # tidak bisa diverifikasi, anggap OK
             continue
         if all(abs(b[i] - bounds[i]) <= 6 for i in range(4)):
+            log("OK", f"{pkg}: {b}")
             return True
     log("WARN", f"{pkg}: task {tid}, bounds {b}, target {bounds}. Output: {out[:100] or '-'}")
     return False
+
+
+def probe_safe_area(pkg):
+    """Cari area layar yang aman (di luar status bar / tombol navigasi)
+    dengan mendorong satu jendela ke tiap tepi; sistem akan menggesernya ke dalam."""
+    width, height = get_active_display_size()
+    tid = wait_for_task(pkg, timeout=10)
+    if not tid:
+        return None
+
+    def shove(l, t, r, b):
+        run_cmd(f"am task resize {tid} {l} {t} {r} {b}")
+        time.sleep(1.2)
+        return get_task_bounds(tid)
+
+    top_b = shove(0, 0, width, 200)
+    bot_b = shove(0, height - 200, width, height)
+    left_b = shove(0, 0, 200, height)
+    right_b = shove(width - 200, 0, width, height)
+    if not (top_b and bot_b and left_b and right_b):
+        return None
+    area = (left_b[0], top_b[1], right_b[2], bot_b[3])
+    if (area[2] - area[0]) < width * 0.8 or (area[3] - area[1]) < height * 0.6:
+        return None
+    return area
+
+
+def tile_all(pkgs):
+    """Rapikan semua jendela setelah semuanya terbuka & stabil. Mengembalikan daftar slot."""
+    global SAFE_AREA
+    log("INFO", "Mengukur area layar yang aman...")
+    area = probe_safe_area(pkgs[0])
+    if area:
+        SAFE_AREA = area
+        log("OK", f"Area aman: {area}")
+    else:
+        log("WARN", "Area aman tidak terdeteksi, memakai ukuran layar penuh.")
+    slots = get_screen_slots()
+    for attempt in range(2):
+        all_ok = True
+        for idx, pkg in enumerate(pkgs):
+            ok = resize_task_window(pkg, slots[idx], wait=8, debug=(attempt == 0))
+            all_ok = all_ok and ok
+        if all_ok:
+            break
+        time.sleep(3)
+    return slots
 
 
 def launch_app(pkg, deep_link, freeform):
@@ -513,7 +580,8 @@ def launch_app(pkg, deep_link, freeform):
     return False
 
 
-def open_and_tile_roblox(pkg, bounds, deep_link=None, force_restart=False):
+def open_and_tile_roblox(pkg, bounds=None, deep_link=None, force_restart=False):
+    """Buka aplikasi, tunggu sampai siap. Jika bounds diisi, langsung di-resize."""
     if force_restart:
         run_cmd(f"am force-stop {pkg}")
         time.sleep(1.5)
@@ -525,7 +593,10 @@ def open_and_tile_roblox(pkg, bounds, deep_link=None, force_restart=False):
     if not ok:
         log("ERR", f"{pkg} gagal dibuka. Kirim output WARN di atas untuk dianalisis.")
         return False
-    resize_task_window(pkg, bounds)
+
+    wait_ready(pkg)
+    if bounds:
+        resize_task_window(pkg, bounds)
     return True
 
 
@@ -633,14 +704,13 @@ def menu_open_tile_only(cfg):
     save_config(cfg)
 
     enable_freeform_mode()
-    slots = get_screen_slots()
     for idx, pkg in enumerate(pkgs):
-        log("INFO", f"Membuka & merapikan Window {idx + 1} ({pkg})...")
-        open_and_tile_roblox(pkg, slots[idx], deep_link=None, force_restart=True)
+        log("INFO", f"Membuka Window {idx + 1} ({pkg}) - tunggu sampai siap...")
+        open_and_tile_roblox(pkg, None, deep_link=None, force_restart=True)
         time.sleep(LAUNCH_DELAY)
 
-    for idx, pkg in enumerate(pkgs):
-        resize_task_window(pkg, slots[idx], wait=3, debug=False)
+    log("INFO", "Semua jendela terbuka. Merapikan 3 layar...")
+    tile_all(pkgs)
 
     log("OK", "Proses buka & rapikan selesai. Silakan buat/login akun manual.")
     input("\nTekan Enter untuk kembali ke menu...")
@@ -722,7 +792,6 @@ def menu_start_rejoin(cfg):
         save_config(cfg)
 
     enable_freeform_mode()
-    slots = get_screen_slots()
     counts = [0, 0, 0]
     statuses = ["Starting", "Starting", "Starting"]
     log_positions = [{}, {}, {}]
@@ -731,17 +800,17 @@ def menu_start_rejoin(cfg):
     webhook = cfg.get("webhook_url", "")
     start_ts = time.time()
 
+    # Buka satu per satu (tunggu tiap jendela siap), baru dirapikan bersama
     for idx, pkg in enumerate(pkgs):
         render_status_table(pkgs, counts, statuses, place_id, start_ts)
-        ok = open_and_tile_roblox(pkg, slots[idx], deep_link=deep_link, force_restart=True)
+        ok = open_and_tile_roblox(pkg, None, deep_link=deep_link, force_restart=True)
         statuses[idx] = "Running" if ok else "Gagal"
         lf = get_latest_log(pkg)
         if lf and os.path.exists(lf):
             log_positions[idx] = {"file": lf, "pos": os.path.getsize(lf)}
         time.sleep(LAUNCH_DELAY)
 
-    for idx, pkg in enumerate(pkgs):
-        resize_task_window(pkg, slots[idx], wait=3, debug=False)
+    slots = tile_all(pkgs)
 
     try:
         while True:
