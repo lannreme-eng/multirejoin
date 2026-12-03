@@ -21,12 +21,6 @@ CHECK_INTERVAL = 6
 LAUNCH_DELAY = 3      # jeda tambahan antar aplikasi
 SETTLE_DELAY = 10     # tunggu aplikasi stabil setelah tampil (naikkan jika HP lambat)
 
-# === SCRIPT YANG OTOMATIS DIMASUKKAN KE FOLDER AUTOEXECUTE DELTA ===
-DELTA_SCRIPTS = {
-    "Follow.lua": 'loadstring(game:HttpGet("https://gist.githubusercontent.com/lannreme-eng/0d1af61a3a2a8b23374b74008f06abb0/raw/3556339f7956fa96f652e7526bd97faa7eb913c0/Testing.lua"))()',
-    "DB.lua": 'loadstring(game:HttpGet("https://api.goha.dev/loader"))()',
-}
-
 DISCONNECT_KEYWORDS = [
     "Disconnected",
     "Connection lost",
@@ -126,7 +120,6 @@ def load_config():
         "deep_link": "",
         "restart_minutes": 0,
         "webhook_url": "",
-        "delta_dir": "",
     }
     if os.path.exists(CONFIG_FILE):
         try:
@@ -339,61 +332,6 @@ def enable_freeform_mode():
     run_cmd("settings put global enable_non_resizable_multi_window 1")
 
 
-# === AUTO PASANG SCRIPT KE FOLDER DELTA ===
-def find_autoexec_dirs(pkgs):
-    """Cari folder autoexec* milik Delta (di /sdcard/Delta* dan folder data tiap klon)."""
-    roots = glob.glob("/sdcard/Delta*") + [f"/sdcard/Android/data/{p}/files" for p in pkgs]
-    found, seen = [], set()
-    for root in roots:
-        if not os.path.isdir(root):
-            continue
-        base = root.rstrip("/").count("/")
-        for dirpath, dirnames, _ in os.walk(root):
-            if dirpath.count("/") - base >= 4:
-                dirnames[:] = []
-                continue
-            for d in dirnames:
-                if d.lower().startswith("autoexec"):
-                    full = os.path.join(dirpath, d)
-                    real = os.path.realpath(full)
-                    if real not in seen:
-                        seen.add(real)
-                        found.append(full)
-    return found
-
-
-def install_delta_scripts(cfg, pkgs, quiet=False):
-    """Tulis semua DELTA_SCRIPTS ke folder Autoexecute. Mengembalikan daftar folder."""
-    custom = (cfg.get("delta_dir") or "").strip()
-    dirs = [custom] if custom else find_autoexec_dirs(pkgs)
-    if not dirs:
-        dirs = ["/sdcard/Delta/Autoexecute"]
-
-    done = []
-    for d in dirs:
-        try:
-            os.makedirs(d, exist_ok=True)
-            for name, code in DELTA_SCRIPTS.items():
-                path = os.path.join(d, name)
-                cur = None
-                if os.path.exists(path):
-                    with open(path, "r", errors="ignore") as f:
-                        cur = f.read().strip()
-                if cur != code:
-                    with open(path, "w") as f:
-                        f.write(code + "\n")
-                try:
-                    os.chmod(path, 0o666)
-                except Exception:
-                    pass
-            done.append(d)
-            if not quiet:
-                log("OK", f"Script Delta terpasang di {d}: {', '.join(DELTA_SCRIPTS)}")
-        except Exception as e:
-            log("WARN", f"Gagal menulis ke {d}: {e}")
-    return done
-
-
 # === PROSES APLIKASI ===
 def is_process_alive(pkg):
     rc, out = run_rc(f"pidof {pkg}")
@@ -588,8 +526,6 @@ def menu_open_only(cfg):
     save_config(cfg)
 
     enable_freeform_mode()
-    install_delta_scripts(cfg, pkgs)
-
     for idx, pkg in enumerate(pkgs):
         log("INFO", f"Membuka Window {idx + 1} ({pkg}) - tunggu sampai siap...")
         open_roblox(pkg, deep_link=None, force_restart=True)
@@ -634,22 +570,6 @@ def menu_set_webhook(cfg):
     input("\nTekan Enter untuk kembali ke menu...")
 
 
-def menu_install_delta(cfg):
-    print(f"\n{C}--- [7] PASANG SCRIPT KE FOLDER DELTA ---{W}")
-    pkgs = cfg.get("roblox_pkgs") or detect_roblox_packages()
-    print(f"Script  : {', '.join(DELTA_SCRIPTS)}")
-    print(f"Folder  : {cfg.get('delta_dir') or '(otomatis)'}")
-    custom = input("Path folder Autoexecute [Enter = otomatis, '-' = reset ke otomatis]: ").strip()
-    if custom == "-":
-        cfg["delta_dir"] = ""
-        save_config(cfg)
-    elif custom:
-        cfg["delta_dir"] = custom
-        save_config(cfg)
-    install_delta_scripts(cfg, pkgs)
-    input("\nTekan Enter untuk kembali ke menu...")
-
-
 def render_status_table(pkgs, counts, statuses, place_id, start_ts):
     os.system("clear")
     uptime = int(time.time() - start_ts)
@@ -691,8 +611,6 @@ def menu_start_rejoin(cfg):
         save_config(cfg)
 
     enable_freeform_mode()
-    install_delta_scripts(cfg, pkgs)
-    time.sleep(2)
 
     counts = [0, 0, 0]
     statuses = ["Starting", "Starting", "Starting"]
@@ -790,7 +708,6 @@ def show_banner_and_menu(cfg):
             print(f"   - W{i}: {p}")
     print(f" Target Map ID     : {G}{map_display}{W}")
     print(f" Auto-Restart      : {Y}{timer_display}{W}  |  Webhook: {Y}{wh_display}{W}")
-    print(f" Script Delta      : {Y}{', '.join(n.replace('.lua', '') for n in DELTA_SCRIPTS)}{W}")
     print(f"{C}--------------------------------------------------{W}")
     print(f"  {G}[1]{W} Start Auto Rejoin (3 Roblox + Tabel Status)")
     print(f"  {G}[2]{W} Auto Download & Install (3 Roblox + Launcher)")
@@ -798,8 +715,7 @@ def show_banner_and_menu(cfg):
     print(f"  {G}[4]{W} Atur ID Map / Link Private Server")
     print(f"  {G}[5]{W} Konfigurasi Auto-Restart Timer")
     print(f"  {G}[6]{W} Konfigurasi Discord Webhook")
-    print(f"  {G}[7]{W} Pasang Script ke Folder Delta")
-    print(f"  {R}[8]{W} Keluar")
+    print(f"  {R}[7]{W} Keluar")
     print(f"{C}=================================================={W}")
 
 
@@ -811,7 +727,7 @@ def main():
     cfg = load_config()
     while True:
         show_banner_and_menu(cfg)
-        choice = input("\nPilih menu (1-8): ").strip()
+        choice = input("\nPilih menu (1-7): ").strip()
 
         if choice == "1":
             menu_start_rejoin(cfg)
@@ -826,8 +742,6 @@ def main():
         elif choice == "6":
             menu_set_webhook(cfg)
         elif choice == "7":
-            menu_install_delta(cfg)
-        elif choice == "8":
             print(f"{Y}Keluar dari tools.{W}")
             break
         else:
