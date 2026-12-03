@@ -13,7 +13,7 @@ from datetime import datetime
 
 # === KONFIGURASI LINK DEFAULT ===
 DEFAULT_GOFILE_URL = "https://gofile.io/d/54Y9FfVM"
-DEFAULT_LAUNCHER_URL = "https://gofile.io/d/c06000ca-1f3e-4e70-9a67-8a2b2b373b5f"
+DEFAULT_LAUNCHER_URL = "https://gofile.io/d/anP0f4ap"
 
 CONFIG_FILE = "/sdcard/Download/multirejoin_config.json"
 USER_AGENT = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"
