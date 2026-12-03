@@ -18,11 +18,14 @@ DEFAULT_LAUNCHER_URL = "https://gofile.io/d/c06000ca-1f3e-4e70-9a67-8a2b2b373b5f
 CONFIG_FILE = "/sdcard/Download/multirejoin_config.json"
 USER_AGENT = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"
 CHECK_INTERVAL = 6
-LAUNCH_DELAY = 3      # jeda tambahan antar jendela
+LAUNCH_DELAY = 3      # jeda tambahan antar aplikasi
 SETTLE_DELAY = 10     # tunggu aplikasi stabil setelah tampil (naikkan jika HP lambat)
-SIDEBAR_MARGIN = 0
 
-SAFE_AREA = None      # (kiri, atas, kanan, bawah) - diisi otomatis saat merapikan
+# === SCRIPT YANG OTOMATIS DIMASUKKAN KE FOLDER AUTOEXECUTE DELTA ===
+DELTA_SCRIPTS = {
+    "Follow.lua": 'loadstring(game:HttpGet("https://gist.githubusercontent.com/lannreme-eng/0d1af61a3a2a8b23374b74008f06abb0/raw/3556339f7956fa96f652e7526bd97faa7eb913c0/Testing.lua"))()',
+    "DB.lua": 'loadstring(game:HttpGet("https://api.goha.dev/loader"))()',
+}
 
 DISCONNECT_KEYWORDS = [
     "Disconnected",
@@ -91,7 +94,7 @@ _WM_SUPPORTED = None
 
 
 def supports_windowing_mode():
-    """Android 10+ mendukung 'am start --windowingMode'."""
+    """Android 10+ mendukung 'am start --windowingMode' (jendela melayang)."""
     global _WM_SUPPORTED
     if _WM_SUPPORTED is None:
         _WM_SUPPORTED = get_sdk() >= 29 or "windowingMode" in run_cmd("am help 2>&1")
@@ -123,6 +126,7 @@ def load_config():
         "deep_link": "",
         "restart_minutes": 0,
         "webhook_url": "",
+        "delta_dir": "",
     }
     if os.path.exists(CONFIG_FILE):
         try:
@@ -327,7 +331,7 @@ def get_launcher_activity(pkg):
     return ""
 
 
-# === PENGATUR FREEFORM MULTI-WINDOW & TATA LETAK ===
+# === MODE JENDELA MELAYANG (tanpa resize) ===
 def enable_freeform_mode():
     run_cmd("settings put global enable_freeform_support 1")
     run_cmd("settings put global force_resizable_activities 1")
@@ -335,96 +339,62 @@ def enable_freeform_mode():
     run_cmd("settings put global enable_non_resizable_multi_window 1")
 
 
-def get_active_display_size():
-    disp = run_cmd("dumpsys window displays", timeout=40)
-    m = re.search(r"cur=(\d+)x(\d+)", disp)
-    if m:
-        return int(m.group(1)), int(m.group(2))
-    size_out = run_cmd("wm size")
-    match = re.findall(r"(\d+)x(\d+)", size_out)
-    return (int(match[-1][0]), int(match[-1][1])) if match else (1280, 720)
+# === AUTO PASANG SCRIPT KE FOLDER DELTA ===
+def find_autoexec_dirs(pkgs):
+    """Cari folder autoexec* milik Delta (di /sdcard/Delta* dan folder data tiap klon)."""
+    roots = glob.glob("/sdcard/Delta*") + [f"/sdcard/Android/data/{p}/files" for p in pkgs]
+    found, seen = [], set()
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        base = root.rstrip("/").count("/")
+        for dirpath, dirnames, _ in os.walk(root):
+            if dirpath.count("/") - base >= 4:
+                dirnames[:] = []
+                continue
+            for d in dirnames:
+                if d.lower().startswith("autoexec"):
+                    full = os.path.join(dirpath, d)
+                    real = os.path.realpath(full)
+                    if real not in seen:
+                        seen.add(real)
+                        found.append(full)
+    return found
 
 
-def default_area():
-    width, height = get_active_display_size()
-    return (SIDEBAR_MARGIN, 0, width, height)
+def install_delta_scripts(cfg, pkgs, quiet=False):
+    """Tulis semua DELTA_SCRIPTS ke folder Autoexecute. Mengembalikan daftar folder."""
+    custom = (cfg.get("delta_dir") or "").strip()
+    dirs = [custom] if custom else find_autoexec_dirs(pkgs)
+    if not dirs:
+        dirs = ["/sdcard/Delta/Autoexecute"]
+
+    done = []
+    for d in dirs:
+        try:
+            os.makedirs(d, exist_ok=True)
+            for name, code in DELTA_SCRIPTS.items():
+                path = os.path.join(d, name)
+                cur = None
+                if os.path.exists(path):
+                    with open(path, "r", errors="ignore") as f:
+                        cur = f.read().strip()
+                if cur != code:
+                    with open(path, "w") as f:
+                        f.write(code + "\n")
+                try:
+                    os.chmod(path, 0o666)
+                except Exception:
+                    pass
+            done.append(d)
+            if not quiet:
+                log("OK", f"Script Delta terpasang di {d}: {', '.join(DELTA_SCRIPTS)}")
+        except Exception as e:
+            log("WARN", f"Gagal menulis ke {d}: {e}")
+    return done
 
 
-def build_slots(area):
-    """Bagi area menjadi 3 bagian sama besar, tidak saling menimpa."""
-    l, t, r, b = area
-    w, h = r - l, b - t
-    if w > h:
-        # Landscape: 3 kolom kiri-tengah-kanan
-        step = w // 3
-        cuts = [l, l + step, l + 2 * step, r]
-        return [(cuts[i], t, cuts[i + 1], b) for i in range(3)]
-    # Portrait: 3 baris atas-tengah-bawah
-    step = h // 3
-    cuts = [t, t + step, t + 2 * step, b]
-    return [(l, cuts[i], r, cuts[i + 1]) for i in range(3)]
-
-
-def get_screen_slots():
-    return build_slots(SAFE_AREA or default_area())
-
-
-# (regex, indeks_grup_task_id, indeks_grup_package)
-TASK_PATTERNS = [
-    (re.compile(r"taskId=(\d+):\s*([\w.]+)/"), 1, 2),
-    (re.compile(r"ActivityRecord\{[0-9a-f]+ u\d+ ([\w.]+)/\S+ t(\d+)\}"), 2, 1),
-    (re.compile(r"Task(?:Record)?\{[0-9a-f]+ #(\d+)[^}]*?\bA=(?:\d+:)?([\w.]+)"), 1, 2),
-]
-
-TASK_SOURCES = (
-    "am stack list",
-    "dumpsys activity activities",
-    "dumpsys activity recents",
-    "dumpsys window windows",
-)
-
-
-def get_task_id(pkg):
-    for cmd in TASK_SOURCES:
-        out = run_cmd(cmd, timeout=40)
-        ids = []
-        for rx, g_id, g_pkg in TASK_PATTERNS:
-            for m in rx.finditer(out):
-                if m.group(g_pkg) == pkg:
-                    ids.append(int(m.group(g_id)))
-        if ids:
-            return str(max(ids))
-
-    # Format "dumpsys activity top": TASK <nama> id=N ... ACTIVITY pkg/cls
-    out = run_cmd("dumpsys activity top", timeout=40)
-    for block in re.split(r"(?m)^\s*TASK\s", out)[1:]:
-        m = re.match(r"(?:\d+:)?\S+\s+id=(\d+)", block)
-        if m and re.search(rf"ACTIVITY {re.escape(pkg)}/", block):
-            return m.group(1)
-    return None
-
-
-def get_task_bounds(tid):
-    out = run_cmd("am stack list")
-    m = re.search(rf"taskId={tid}:.*?bounds=\[(\d+),(\d+)\]\[(\d+),(\d+)\]", out)
-    return tuple(int(v) for v in m.groups()) if m else None
-
-
-def debug_task_lookup(pkg):
-    """Tampilkan info singkat supaya mudah di-screenshot kalau task tidak ketemu."""
-    rel = run_cmd("getprop ro.build.version.release")
-    log("WARN", f"DEBUG Android {rel} (SDK {get_sdk()}) | windowingMode: {supports_windowing_mode()}")
-    log("WARN", f"DEBUG am = {run_cmd('command -v am')}")
-    for cmd in ("dumpsys activity activities", "am stack list"):
-        out = run_cmd(cmd, timeout=40)
-        lines = [l.strip() for l in out.splitlines() if pkg in l][:3]
-        log("WARN", f"DEBUG {cmd}: {len(out)} karakter, {len(lines)} baris cocok")
-        for l in lines:
-            print("   " + l[:150])
-        if not lines:
-            print("   " + out[:150].replace("\n", " "))
-
-
+# === PROSES APLIKASI ===
 def is_process_alive(pkg):
     rc, out = run_rc(f"pidof {pkg}")
     if out and all(t.isdigit() for t in out.split()):
@@ -453,18 +423,7 @@ def wait_process(pkg, timeout=15):
     return False
 
 
-def wait_for_task(pkg, timeout=15):
-    end = time.time() + timeout
-    while time.time() < end:
-        if is_process_alive(pkg):
-            tid = get_task_id(pkg)
-            if tid:
-                return tid
-        time.sleep(1)
-    return None
-
-
-def wait_ready(pkg, timeout=45):
+def wait_ready(pkg, timeout=30):
     """Tunggu sampai aplikasi benar-benar tampil, lalu beri jeda supaya stabil."""
     end = time.time() + timeout
     pat = re.compile(rf"[Rr]esumedActivity[^\n]*\b{re.escape(pkg)}/")
@@ -475,79 +434,6 @@ def wait_ready(pkg, timeout=45):
                 break
         time.sleep(2)
     time.sleep(SETTLE_DELAY)
-
-
-def resize_task_window(pkg, bounds, wait=15, debug=True):
-    x1, y1, x2, y2 = bounds
-    tid = wait_for_task(pkg, timeout=wait)
-    if not tid:
-        log("WARN", f"Task {pkg} tidak ditemukan, resize dilewati.")
-        if debug:
-            debug_task_lookup(pkg)
-        return False
-    b, out = None, ""
-    for _ in range(3):
-        out = run_cmd(f"am task resize {tid} {x1} {y1} {x2} {y2}")
-        if am_failed(out):
-            out = run_cmd(f"am task resize {tid} {x1},{y1},{x2},{y2}")
-        time.sleep(1.2)
-        b = get_task_bounds(tid)
-        if b is None:
-            if not am_failed(out):
-                return True  # tidak bisa diverifikasi, anggap OK
-            continue
-        if all(abs(b[i] - bounds[i]) <= 6 for i in range(4)):
-            log("OK", f"{pkg}: {b}")
-            return True
-    log("WARN", f"{pkg}: task {tid}, bounds {b}, target {bounds}. Output: {out[:100] or '-'}")
-    return False
-
-
-def probe_safe_area(pkg):
-    """Cari area layar yang aman (di luar status bar / tombol navigasi)
-    dengan mendorong satu jendela ke tiap tepi; sistem akan menggesernya ke dalam."""
-    width, height = get_active_display_size()
-    tid = wait_for_task(pkg, timeout=10)
-    if not tid:
-        return None
-
-    def shove(l, t, r, b):
-        run_cmd(f"am task resize {tid} {l} {t} {r} {b}")
-        time.sleep(1.2)
-        return get_task_bounds(tid)
-
-    top_b = shove(0, 0, width, 200)
-    bot_b = shove(0, height - 200, width, height)
-    left_b = shove(0, 0, 200, height)
-    right_b = shove(width - 200, 0, width, height)
-    if not (top_b and bot_b and left_b and right_b):
-        return None
-    area = (left_b[0], top_b[1], right_b[2], bot_b[3])
-    if (area[2] - area[0]) < width * 0.8 or (area[3] - area[1]) < height * 0.6:
-        return None
-    return area
-
-
-def tile_all(pkgs):
-    """Rapikan semua jendela setelah semuanya terbuka & stabil. Mengembalikan daftar slot."""
-    global SAFE_AREA
-    log("INFO", "Mengukur area layar yang aman...")
-    area = probe_safe_area(pkgs[0])
-    if area:
-        SAFE_AREA = area
-        log("OK", f"Area aman: {area}")
-    else:
-        log("WARN", "Area aman tidak terdeteksi, memakai ukuran layar penuh.")
-    slots = get_screen_slots()
-    for attempt in range(2):
-        all_ok = True
-        for idx, pkg in enumerate(pkgs):
-            ok = resize_task_window(pkg, slots[idx], wait=8, debug=(attempt == 0))
-            all_ok = all_ok and ok
-        if all_ok:
-            break
-        time.sleep(3)
-    return slots
 
 
 def launch_app(pkg, deep_link, freeform):
@@ -580,8 +466,8 @@ def launch_app(pkg, deep_link, freeform):
     return False
 
 
-def open_and_tile_roblox(pkg, bounds=None, deep_link=None, force_restart=False):
-    """Buka aplikasi, tunggu sampai siap. Jika bounds diisi, langsung di-resize."""
+def open_roblox(pkg, deep_link=None, force_restart=False):
+    """Buka aplikasi (tanpa resize) dan tunggu sampai siap."""
     if force_restart:
         run_cmd(f"am force-stop {pkg}")
         time.sleep(1.5)
@@ -595,8 +481,6 @@ def open_and_tile_roblox(pkg, bounds=None, deep_link=None, force_restart=False):
         return False
 
     wait_ready(pkg)
-    if bounds:
-        resize_task_window(pkg, bounds)
     return True
 
 
@@ -692,8 +576,8 @@ def menu_auto_setup_apk(cfg):
     input("\nTekan Enter untuk kembali ke menu...")
 
 
-def menu_open_tile_only(cfg):
-    print(f"\n{C}--- [3] BUKA & RAPIKAN 3 LAYAR ROBLOX (LOGIN MANUAL) ---{W}")
+def menu_open_only(cfg):
+    print(f"\n{C}--- [3] BUKA 3 ROBLOX (BUAT/LOGIN AKUN MANUAL) ---{W}")
     pkgs = detect_roblox_packages() if len(cfg.get("roblox_pkgs", [])) < 3 else cfg["roblox_pkgs"]
     if len(pkgs) < 3:
         log("ERR", f"Baru terdeteksi {len(pkgs)} aplikasi. Jalankan Menu [2] terlebih dahulu.")
@@ -704,15 +588,14 @@ def menu_open_tile_only(cfg):
     save_config(cfg)
 
     enable_freeform_mode()
+    install_delta_scripts(cfg, pkgs)
+
     for idx, pkg in enumerate(pkgs):
         log("INFO", f"Membuka Window {idx + 1} ({pkg}) - tunggu sampai siap...")
-        open_and_tile_roblox(pkg, None, deep_link=None, force_restart=True)
+        open_roblox(pkg, deep_link=None, force_restart=True)
         time.sleep(LAUNCH_DELAY)
 
-    log("INFO", "Semua jendela terbuka. Merapikan 3 layar...")
-    tile_all(pkgs)
-
-    log("OK", "Proses buka & rapikan selesai. Silakan buat/login akun manual.")
+    log("OK", "Ketiga Roblox sudah dibuka. Silakan buat/login akun manual.")
     input("\nTekan Enter untuk kembali ke menu...")
 
 
@@ -748,6 +631,22 @@ def menu_set_webhook(cfg):
     cfg["webhook_url"] = wh
     save_config(cfg)
     log("OK", "Webhook diperbarui.")
+    input("\nTekan Enter untuk kembali ke menu...")
+
+
+def menu_install_delta(cfg):
+    print(f"\n{C}--- [7] PASANG SCRIPT KE FOLDER DELTA ---{W}")
+    pkgs = cfg.get("roblox_pkgs") or detect_roblox_packages()
+    print(f"Script  : {', '.join(DELTA_SCRIPTS)}")
+    print(f"Folder  : {cfg.get('delta_dir') or '(otomatis)'}")
+    custom = input("Path folder Autoexecute [Enter = otomatis, '-' = reset ke otomatis]: ").strip()
+    if custom == "-":
+        cfg["delta_dir"] = ""
+        save_config(cfg)
+    elif custom:
+        cfg["delta_dir"] = custom
+        save_config(cfg)
+    install_delta_scripts(cfg, pkgs)
     input("\nTekan Enter untuk kembali ke menu...")
 
 
@@ -792,6 +691,9 @@ def menu_start_rejoin(cfg):
         save_config(cfg)
 
     enable_freeform_mode()
+    install_delta_scripts(cfg, pkgs)
+    time.sleep(2)
+
     counts = [0, 0, 0]
     statuses = ["Starting", "Starting", "Starting"]
     log_positions = [{}, {}, {}]
@@ -800,17 +702,15 @@ def menu_start_rejoin(cfg):
     webhook = cfg.get("webhook_url", "")
     start_ts = time.time()
 
-    # Buka satu per satu (tunggu tiap jendela siap), baru dirapikan bersama
+    # Buka satu per satu (tiap aplikasi ditunggu sampai siap)
     for idx, pkg in enumerate(pkgs):
         render_status_table(pkgs, counts, statuses, place_id, start_ts)
-        ok = open_and_tile_roblox(pkg, None, deep_link=deep_link, force_restart=True)
+        ok = open_roblox(pkg, deep_link=deep_link, force_restart=True)
         statuses[idx] = "Running" if ok else "Gagal"
         lf = get_latest_log(pkg)
         if lf and os.path.exists(lf):
             log_positions[idx] = {"file": lf, "pos": os.path.getsize(lf)}
         time.sleep(LAUNCH_DELAY)
-
-    slots = tile_all(pkgs)
 
     try:
         while True:
@@ -819,7 +719,7 @@ def menu_start_rejoin(cfg):
                     statuses[idx] = "Rejoining"
                     counts[idx] += 1
                     render_status_table(pkgs, counts, statuses, place_id, start_ts)
-                    ok = open_and_tile_roblox(pkg, slots[idx], deep_link=deep_link, force_restart=True)
+                    ok = open_roblox(pkg, deep_link=deep_link, force_restart=True)
                     statuses[idx] = "Running" if ok else "Gagal"
                     time.sleep(LAUNCH_DELAY)
                 last_periodic_restart = time.time()
@@ -852,7 +752,7 @@ def menu_start_rejoin(cfg):
                     counts[idx] += 1
                     render_status_table(pkgs, counts, statuses, place_id, start_ts)
                     send_webhook(webhook, f"⚠️ **Window {idx+1}** (`{pkg}`) terkena **{reason}**. Rejoin ke-{counts[idx]}...")
-                    ok = open_and_tile_roblox(pkg, slots[idx], deep_link=deep_link, force_restart=True)
+                    ok = open_roblox(pkg, deep_link=deep_link, force_restart=True)
                     statuses[idx] = "Running" if ok else "Gagal"
                     lf = get_latest_log(pkg)
                     if lf and os.path.exists(lf):
@@ -890,14 +790,16 @@ def show_banner_and_menu(cfg):
             print(f"   - W{i}: {p}")
     print(f" Target Map ID     : {G}{map_display}{W}")
     print(f" Auto-Restart      : {Y}{timer_display}{W}  |  Webhook: {Y}{wh_display}{W}")
+    print(f" Script Delta      : {Y}{', '.join(n.replace('.lua', '') for n in DELTA_SCRIPTS)}{W}")
     print(f"{C}--------------------------------------------------{W}")
-    print(f"  {G}[1]{W} Start Auto Rejoin (3 Layar + Tabel Status)")
+    print(f"  {G}[1]{W} Start Auto Rejoin (3 Roblox + Tabel Status)")
     print(f"  {G}[2]{W} Auto Download & Install (3 Roblox + Launcher)")
-    print(f"  {G}[3]{W} Buka & Rapikan 3 Roblox Saja (Buat/Login Akun)")
+    print(f"  {G}[3]{W} Buka 3 Roblox Saja (Buat/Login Akun)")
     print(f"  {G}[4]{W} Atur ID Map / Link Private Server")
     print(f"  {G}[5]{W} Konfigurasi Auto-Restart Timer")
     print(f"  {G}[6]{W} Konfigurasi Discord Webhook")
-    print(f"  {R}[7]{W} Keluar")
+    print(f"  {G}[7]{W} Pasang Script ke Folder Delta")
+    print(f"  {R}[8]{W} Keluar")
     print(f"{C}=================================================={W}")
 
 
@@ -909,14 +811,14 @@ def main():
     cfg = load_config()
     while True:
         show_banner_and_menu(cfg)
-        choice = input("\nPilih menu (1-7): ").strip()
+        choice = input("\nPilih menu (1-8): ").strip()
 
         if choice == "1":
             menu_start_rejoin(cfg)
         elif choice == "2":
             menu_auto_setup_apk(cfg)
         elif choice == "3":
-            menu_open_tile_only(cfg)
+            menu_open_only(cfg)
         elif choice == "4":
             menu_set_map(cfg)
         elif choice == "5":
@@ -924,6 +826,8 @@ def main():
         elif choice == "6":
             menu_set_webhook(cfg)
         elif choice == "7":
+            menu_install_delta(cfg)
+        elif choice == "8":
             print(f"{Y}Keluar dari tools.{W}")
             break
         else:
