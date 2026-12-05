@@ -18,8 +18,9 @@ DEFAULT_LAUNCHER_URL = "https://gofile.io/d/c06000ca-1f3e-4e70-9a67-8a2b2b373b5f
 CONFIG_FILE = "/sdcard/Download/multirejoin_config.json"
 USER_AGENT = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"
 CHECK_INTERVAL = 6
-LAUNCH_DELAY = 3      # jeda tambahan antar aplikasi
-SETTLE_DELAY = 10     # tunggu aplikasi stabil setelah tampil (naikkan jika HP lambat)
+LAUNCH_DELAY = 3          # jeda tambahan antar aplikasi
+SETTLE_DELAY = 10         # tunggu aplikasi stabil (dipakai di Menu 3)
+DEFAULT_JOIN_DELAY = 60   # detik menunggu Roblox masuk map sebelum buka Roblox berikutnya
 
 # === SCRIPT YANG OTOMATIS DIMASUKKAN KE FOLDER AUTOEXECUTE DELTA ===
 DELTA_SCRIPTS = {
@@ -125,6 +126,7 @@ def load_config():
         "place_id": "",
         "deep_link": "",
         "restart_minutes": 0,
+        "join_delay": DEFAULT_JOIN_DELAY,
         "webhook_url": "",
         "delta_dir": "",
     }
@@ -144,6 +146,13 @@ def save_config(cfg):
     os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
     with open(CONFIG_FILE, "w") as f:
         json.dump(cfg, f, indent=2)
+
+
+def get_join_delay(cfg):
+    try:
+        return max(0, int(cfg.get("join_delay", DEFAULT_JOIN_DELAY)))
+    except Exception:
+        return DEFAULT_JOIN_DELAY
 
 
 def log(level, msg):
@@ -423,8 +432,8 @@ def wait_process(pkg, timeout=15):
     return False
 
 
-def wait_ready(pkg, timeout=30):
-    """Tunggu sampai aplikasi benar-benar tampil, lalu beri jeda supaya stabil."""
+def wait_ready(pkg, timeout=30, settle=True):
+    """Tunggu sampai aplikasi benar-benar tampil (opsional: beri jeda supaya stabil)."""
     end = time.time() + timeout
     pat = re.compile(rf"[Rr]esumedActivity[^\n]*\b{re.escape(pkg)}/")
     while time.time() < end:
@@ -433,7 +442,17 @@ def wait_ready(pkg, timeout=30):
             if pat.search(out):
                 break
         time.sleep(2)
-    time.sleep(SETTLE_DELAY)
+    if settle:
+        time.sleep(SETTLE_DELAY)
+
+
+def wait_join(seconds, pkg=""):
+    """Tunggu Roblox masuk ke map sebelum membuka Roblox berikutnya (hitung mundur)."""
+    for left in range(int(seconds), 0, -1):
+        print(f"\r{C}[WAIT]{W} Menunggu {pkg} masuk map... {left:3d} detik ", end="", flush=True)
+        time.sleep(1)
+    if seconds > 0:
+        print()
 
 
 def launch_app(pkg, deep_link, freeform):
@@ -466,8 +485,8 @@ def launch_app(pkg, deep_link, freeform):
     return False
 
 
-def open_roblox(pkg, deep_link=None, force_restart=False):
-    """Buka aplikasi (tanpa resize) dan tunggu sampai siap."""
+def open_roblox(pkg, deep_link=None, force_restart=False, settle=True):
+    """Buka aplikasi (tanpa resize) dan tunggu sampai tampil."""
     if force_restart:
         run_cmd(f"am force-stop {pkg}")
         time.sleep(1.5)
@@ -480,7 +499,7 @@ def open_roblox(pkg, deep_link=None, force_restart=False):
         log("ERR", f"{pkg} gagal dibuka. Kirim output WARN di atas untuk dianalisis.")
         return False
 
-    wait_ready(pkg)
+    wait_ready(pkg, settle=settle)
     return True
 
 
@@ -613,15 +632,26 @@ def menu_set_map(cfg):
     input("\nTekan Enter untuk kembali ke menu...")
 
 
-def menu_set_restart_timer(cfg):
-    print(f"\n{C}--- [5] KONFIGURASI AUTO-RESTART BERKALA ---{W}")
-    val = input("Restart paksa semua Roblox tiap berapa menit? (0 = mati / hanya saat force close): ").strip()
+def menu_set_timers(cfg):
+    print(f"\n{C}--- [5] KONFIGURASI TIMER (JEDA JOIN & AUTO-RESTART) ---{W}")
+    print(f" Jeda tunggu masuk map : {get_join_delay(cfg)} detik")
+    print(f" Auto-restart berkala  : {cfg.get('restart_minutes', 0)} menit (0 = mati)")
+
+    val = input("\nJeda tunggu masuk map sebelum buka Roblox berikutnya (detik) [Enter = tetap]: ").strip()
+    if val.isdigit():
+        cfg["join_delay"] = int(val)
+        log("OK", f"Jeda join diatur ke {val} detik.")
+    elif val:
+        log("ERR", "Masukkan angka saja.")
+
+    val = input("Restart paksa semua Roblox tiap berapa menit? (0 = mati) [Enter = tetap]: ").strip()
     if val.isdigit():
         cfg["restart_minutes"] = int(val)
-        save_config(cfg)
         log("OK", f"Auto-restart diatur ke {val} menit.")
-    else:
+    elif val:
         log("ERR", "Masukkan angka saja.")
+
+    save_config(cfg)
     input("\nTekan Enter untuk kembali ke menu...")
 
 
@@ -663,7 +693,7 @@ def render_status_table(pkgs, counts, statuses, place_id, start_ts):
     for i, pkg in enumerate(pkgs):
         short_pkg = (pkg[:22] + "..") if len(pkg) > 24 else pkg.ljust(24)
         st = statuses[i]
-        st_color = G if st == "Running" else (Y if st in ("Rejoining", "Starting") else R)
+        st_color = G if st == "Running" else (Y if st in ("Rejoining", "Starting", "Joining") else R)
         print(f"|   W{i+1}   | {short_pkg} |  {str(counts[i]).rjust(3)}x  | {st_color}{st.ljust(11)}{W} |")
     print("+--------+--------------------------+--------+-------------+")
     print(f"{Y}Tekan CTRL + C untuk berhenti dan kembali ke menu utama.{W}\n")
@@ -699,28 +729,36 @@ def menu_start_rejoin(cfg):
     log_positions = [{}, {}, {}]
     last_periodic_restart = time.time()
     restart_sec = cfg.get("restart_minutes", 0) * 60
+    join_delay = get_join_delay(cfg)
     webhook = cfg.get("webhook_url", "")
     start_ts = time.time()
 
-    # Buka satu per satu (tiap aplikasi ditunggu sampai siap)
-    for idx, pkg in enumerate(pkgs):
+    def start_one(idx, pkg, label):
+        """Buka satu Roblox -> masuk map -> tunggu masuk (jeda) -> baru lanjut ke berikutnya."""
+        statuses[idx] = label
         render_status_table(pkgs, counts, statuses, place_id, start_ts)
-        ok = open_roblox(pkg, deep_link=deep_link, force_restart=True)
+        ok = open_roblox(pkg, deep_link=deep_link, force_restart=True, settle=False)
+        if ok:
+            statuses[idx] = "Joining"
+            render_status_table(pkgs, counts, statuses, place_id, start_ts)
+            wait_join(join_delay, pkg)
         statuses[idx] = "Running" if ok else "Gagal"
         lf = get_latest_log(pkg)
         if lf and os.path.exists(lf):
             log_positions[idx] = {"file": lf, "pos": os.path.getsize(lf)}
+        return ok
+
+    # Buka berurutan: satu masuk map dulu, baru yang berikutnya
+    for idx, pkg in enumerate(pkgs):
+        start_one(idx, pkg, "Starting")
         time.sleep(LAUNCH_DELAY)
 
     try:
         while True:
             if restart_sec > 0 and (time.time() - last_periodic_restart) >= restart_sec:
                 for idx, pkg in enumerate(pkgs):
-                    statuses[idx] = "Rejoining"
                     counts[idx] += 1
-                    render_status_table(pkgs, counts, statuses, place_id, start_ts)
-                    ok = open_roblox(pkg, deep_link=deep_link, force_restart=True)
-                    statuses[idx] = "Running" if ok else "Gagal"
+                    start_one(idx, pkg, "Rejoining")
                     time.sleep(LAUNCH_DELAY)
                 last_periodic_restart = time.time()
 
@@ -748,15 +786,9 @@ def menu_start_rejoin(cfg):
                             pass
 
                 if need_rejoin:
-                    statuses[idx] = "Rejoining"
                     counts[idx] += 1
-                    render_status_table(pkgs, counts, statuses, place_id, start_ts)
                     send_webhook(webhook, f"⚠️ **Window {idx+1}** (`{pkg}`) terkena **{reason}**. Rejoin ke-{counts[idx]}...")
-                    ok = open_roblox(pkg, deep_link=deep_link, force_restart=True)
-                    statuses[idx] = "Running" if ok else "Gagal"
-                    lf = get_latest_log(pkg)
-                    if lf and os.path.exists(lf):
-                        log_positions[idx] = {"file": lf, "pos": os.path.getsize(lf)}
+                    start_one(idx, pkg, "Rejoining")
                     time.sleep(LAUNCH_DELAY)
                 else:
                     statuses[idx] = "Running"
@@ -789,6 +821,7 @@ def show_banner_and_menu(cfg):
         for i, p in enumerate(pkgs, 1):
             print(f"   - W{i}: {p}")
     print(f" Target Map ID     : {G}{map_display}{W}")
+    print(f" Jeda Join         : {Y}{get_join_delay(cfg)} detik{W}")
     print(f" Auto-Restart      : {Y}{timer_display}{W}  |  Webhook: {Y}{wh_display}{W}")
     print(f" Script Delta      : {Y}{', '.join(n.replace('.lua', '') for n in DELTA_SCRIPTS)}{W}")
     print(f"{C}--------------------------------------------------{W}")
@@ -796,7 +829,7 @@ def show_banner_and_menu(cfg):
     print(f"  {G}[2]{W} Auto Download & Install (3 Roblox + Launcher)")
     print(f"  {G}[3]{W} Buka 3 Roblox Saja (Buat/Login Akun)")
     print(f"  {G}[4]{W} Atur ID Map / Link Private Server")
-    print(f"  {G}[5]{W} Konfigurasi Auto-Restart Timer")
+    print(f"  {G}[5]{W} Konfigurasi Timer (Jeda Join & Auto-Restart)")
     print(f"  {G}[6]{W} Konfigurasi Discord Webhook")
     print(f"  {G}[7]{W} Pasang Script ke Folder Delta")
     print(f"  {R}[8]{W} Keluar")
@@ -822,7 +855,7 @@ def main():
         elif choice == "4":
             menu_set_map(cfg)
         elif choice == "5":
-            menu_set_restart_timer(cfg)
+            menu_set_timers(cfg)
         elif choice == "6":
             menu_set_webhook(cfg)
         elif choice == "7":
