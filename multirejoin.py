@@ -8,12 +8,14 @@ import glob
 import shlex
 import hashlib
 import urllib.request
+import urllib.parse
 import subprocess
 from datetime import datetime
 
 # === KONFIGURASI LINK DEFAULT ===
 DEFAULT_GOFILE_URL = "https://gofile.io/d/vv77WeaK"
 DEFAULT_LAUNCHER_URL = "https://gofile.io/d/c06000ca-1f3e-4e70-9a67-8a2b2b373b5f"
+DEFAULT_FRIEND_PROFILE_URL = "https://www.roblox.com/share?code=fb708a7901325d44a1c1e1fdfd775fdf&type=Profile&source=ProfileShare&stamp=1797007435267"
 
 CONFIG_FILE = "/sdcard/Download/multirejoin_config.json"
 USER_AGENT = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"
@@ -129,6 +131,7 @@ def load_config():
         "join_delay": DEFAULT_JOIN_DELAY,
         "webhook_url": "",
         "delta_dir": "",
+        "friend_profile_link": DEFAULT_FRIEND_PROFILE_URL,
     }
     if os.path.exists(CONFIG_FILE):
         try:
@@ -548,6 +551,44 @@ def parse_target_link(raw):
     return None, None
 
 
+def parse_roblox_profile_link(raw):
+    """Terima share link profil Roblox atau URL profil pengguna."""
+    raw = raw.strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = "https://" + raw
+
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return None
+
+    if parsed.scheme.lower() == "roblox":
+        query = urllib.parse.parse_qs(parsed.query)
+        code = query.get("code", [""])[0]
+        if (parsed.netloc.lower() == "navigation" and parsed.path == "/share_links"
+                and query.get("type", [""])[0].lower() == "profile"
+                and re.fullmatch(r"[A-Za-z0-9_-]+", code)):
+            return raw
+        return None
+
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme.lower() != "https" or not (host == "roblox.com" or host.endswith(".roblox.com")):
+        return None
+
+    if parsed.path.lower() == "/share":
+        query = urllib.parse.parse_qs(parsed.query)
+        code = query.get("code", [""])[0]
+        if query.get("type", [""])[0].lower() == "profile" and re.fullmatch(r"[A-Za-z0-9_-]+", code):
+            return raw
+        return None
+
+    if re.fullmatch(r"/users/\d+/profile/?", parsed.path, flags=re.IGNORECASE):
+        return raw
+    return None
+
+
 # === FITUR TIAP MENU ===
 def menu_auto_setup_apk(cfg):
     print(f"\n{C}--- [2] AUTO DOWNLOAD & INSTALL 4 APK ---{W}")
@@ -629,6 +670,53 @@ def menu_set_map(cfg):
         cfg["deep_link"] = dlink
         save_config(cfg)
         log("OK", f"Target Map tersimpan -> ID: {pid}")
+    input("\nTekan Enter untuk kembali ke menu...")
+
+
+def menu_open_friend_profile(cfg):
+    print(f"\n{C}--- [8] BUKA PROFIL UNTUK TAMBAH TEMAN ---{W}")
+    saved_link = cfg.get("friend_profile_link", DEFAULT_FRIEND_PROFILE_URL)
+    raw = input("Link profil Roblox [Enter = link tersimpan]: ").strip() or saved_link
+    profile_link = parse_roblox_profile_link(raw)
+    if not profile_link:
+        log("ERR", "Link tidak valid. Gunakan share link bertipe Profile atau URL profil Roblox.")
+        input("\nTekan Enter untuk kembali...")
+        return
+
+    pkgs = cfg.get("roblox_pkgs") or detect_roblox_packages()
+    if not pkgs:
+        log("ERR", "Aplikasi Roblox belum terdeteksi.")
+        input("\nTekan Enter untuk kembali...")
+        return
+
+    print("Pilih aplikasi Roblox yang akan membuka profil:")
+    for idx, pkg in enumerate(pkgs, 1):
+        print(f"  [{idx}] {pkg}")
+    print("  [0] Semua aplikasi")
+    choice = input("Pilihan: ").strip()
+    if choice == "0":
+        selected = pkgs
+    elif choice.isdigit() and 1 <= int(choice) <= len(pkgs):
+        selected = [pkgs[int(choice) - 1]]
+    else:
+        log("ERR", "Pilihan aplikasi tidak valid.")
+        input("\nTekan Enter untuk kembali...")
+        return
+
+    cfg["friend_profile_link"] = profile_link
+    save_config(cfg)
+    freeform = supports_windowing_mode()
+    for pkg in selected:
+        log("INFO", f"Membuka profil Roblox di {pkg}...")
+        ok = launch_app(pkg, profile_link, freeform)
+        if not ok and freeform:
+            ok = launch_app(pkg, profile_link, False)
+        if ok:
+            log("OK", f"Profil dibuka di {pkg}. Tinjau profil lalu ketuk Tambah Teman di Roblox.")
+        else:
+            log("ERR", f"Profil gagal dibuka di {pkg}.")
+        time.sleep(1)
+
     input("\nTekan Enter untuk kembali ke menu...")
 
 
@@ -832,7 +920,8 @@ def show_banner_and_menu(cfg):
     print(f"  {G}[5]{W} Konfigurasi Timer (Jeda Join & Auto-Restart)")
     print(f"  {G}[6]{W} Konfigurasi Discord Webhook")
     print(f"  {G}[7]{W} Pasang Script ke Folder Delta")
-    print(f"  {R}[8]{W} Keluar")
+    print(f"  {G}[8]{W} Buka Profil Roblox untuk Tambah Teman")
+    print(f"  {R}[9]{W} Keluar")
     print(f"{C}=================================================={W}")
 
 
@@ -861,6 +950,8 @@ def main():
         elif choice == "7":
             menu_install_delta(cfg)
         elif choice == "8":
+            menu_open_friend_profile(cfg)
+        elif choice == "9":
             print(f"{Y}Keluar dari tools.{W}")
             break
         else:
