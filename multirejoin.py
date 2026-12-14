@@ -26,8 +26,9 @@ DEFAULT_JOIN_DELAY = 60   # detik menunggu Roblox masuk map sebelum buka Roblox 
 
 # === SCRIPT YANG OTOMATIS DIMASUKKAN KE FOLDER AUTOEXECUTE DELTA ===
 DELTA_SCRIPTS = {
-    "Follow.lua": 'loadstring(game:HttpGet("https://gist.githubusercontent.com/lannreme-eng/0d1af61a3a2a8b23374b74008f06abb0/raw/3556339f7956fa96f652e7526bd97faa7eb913c0/Testing.lua"))()',
-    "DB.lua": 'loadstring(game:HttpGet("https://api.goha.dev/loader"))()',
+    "AJJAN": 'loadstring(game:HttpGet("https://api.luarmor.net/files/v4/loaders/359e97f8618e9008afe5f496184ebb7c.lua"))()',
+    "TRACKSTAT": '_G.Config = {ApiKey = "KEY_24379aca2a96bee1b9d7f34ff80345c3"}
+loadstring(game:HttpGet("https://nomercy.cloud/trackstat.lua"))()',
 }
 
 DISCONNECT_KEYWORDS = [
