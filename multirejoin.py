@@ -212,7 +212,8 @@ def get_gofile_guest_token():
     raise RuntimeError("Gagal membuat token tamu Gofile.")
 
 
-def fetch_gofile_apks(folder_url, max_files=3):
+def fetch_gofile_apks(folder_url, max_files=None):
+    """max_files=None -> ambil SEMUA apk di folder (tidak dibatasi)."""
     # ID folder bisa berupa kode pendek atau UUID (pakai tanda minus)
     m = re.search(r"gofile\.io/d/([a-zA-Z0-9-]+)", folder_url)
     if not m:
@@ -285,17 +286,31 @@ def get_installed_packages(third_party_only=False):
 
 
 def detect_roblox_packages():
+    """Deteksi SEMUA klon Roblox yang terpasang (tanpa batas jumlah)."""
     all_3rd = get_installed_packages(third_party_only=True)
-    rblx = sorted([p for p in all_3rd if ("roblox" in p.lower() or "clien" in p.lower()) and p not in EXCLUDED_PKGS])
-    if len(rblx) >= 3:
-        return rblx[:3]
+    rblx = sorted([
+        p for p in all_3rd
+        if ("roblox" in p.lower() or "clien" in p.lower()) and p not in EXCLUDED_PKGS
+    ])
+    if rblx:
+        return rblx
 
+    # Fallback: tidak ada paket bernama roblox/clien -> ambil aplikasi pihak ketiga lain
     others = sorted([
         p for p in all_3rd
-        if p not in EXCLUDED_PKGS and "ginlemon" not in p.lower() and "launcher" not in p.lower() and "ugphone" not in p.lower()
+        if p not in EXCLUDED_PKGS and "ginlemon" not in p.lower()
+        and "launcher" not in p.lower() and "ugphone" not in p.lower()
     ])
-    combined = rblx + [p for p in others if p not in rblx]
-    return combined[:3]
+    return others[:3]
+
+
+def get_pkgs(cfg):
+    """Selalu deteksi ulang supaya klon baru langsung terbaca."""
+    pkgs = detect_roblox_packages()
+    if pkgs and cfg.get("roblox_pkgs") != pkgs:
+        cfg["roblox_pkgs"] = pkgs
+        save_config(cfg)
+    return pkgs
 
 
 def install_apk_and_detect_pkg(apk_path, label):
@@ -591,30 +606,32 @@ def parse_roblox_profile_link(raw):
 
 # === FITUR TIAP MENU ===
 def menu_auto_setup_apk(cfg):
-    print(f"\n{C}--- [2] AUTO DOWNLOAD & INSTALL 4 APK ---{W}")
+    print(f"\n{C}--- [2] AUTO DOWNLOAD & INSTALL APK ROBLOX + LAUNCHER ---{W}")
     gf_in = input("Link Folder Gofile Roblox [Enter = default]: ").strip()
     gofile_url = normalize_url(gf_in) if gf_in else cfg.get("gofile_url", DEFAULT_GOFILE_URL)
 
     lnc_in = input("Link Folder Gofile Launcher [Enter = default]: ").strip()
     launcher_url = normalize_url(lnc_in) if lnc_in else cfg.get("launcher_url", DEFAULT_LAUNCHER_URL)
 
+    cnt_in = input("Jumlah APK Roblox yang diinstal [Enter = semua di folder]: ").strip()
+    max_files = int(cnt_in) if cnt_in.isdigit() and int(cnt_in) > 0 else None
+
     dl_dir = "/sdcard/Download/AutoRejoinAPK"
     os.makedirs(dl_dir, exist_ok=True)
 
     try:
-        selected_apks, gf_token = fetch_gofile_apks(gofile_url, max_files=3)
+        selected_apks, gf_token = fetch_gofile_apks(gofile_url, max_files=max_files)
     except Exception as e:
         log("ERR", str(e))
         input("\nTekan Enter untuk kembali ke menu...")
         return
 
-    detected = []
+    log("INFO", f"Ditemukan {len(selected_apks)} APK Roblox di folder.")
+
     for idx, (fname, flink) in enumerate(selected_apks, 1):
         dest = os.path.join(dl_dir, f"roblox_{idx}.apk")
         if download_file(flink, dest, f"Roblox {idx} ({fname})", gofile_token=gf_token):
-            pkg = install_apk_and_detect_pkg(dest, f"Roblox {idx}")
-            if pkg and pkg != "ALREADY_INSTALLED":
-                detected.append(pkg)
+            install_apk_and_detect_pkg(dest, f"Roblox {idx}")
 
     if launcher_url:
         lnc_dest = os.path.join(dl_dir, "launcher.apk")
@@ -625,37 +642,33 @@ def menu_auto_setup_apk(cfg):
         except Exception as e:
             log("WARN", f"Launcher dilewati: {e}")
 
-    if len(detected) < 3:
-        detected = detect_roblox_packages()
+    detected = detect_roblox_packages()
 
     cfg["gofile_url"] = gofile_url
     cfg["launcher_url"] = launcher_url
     cfg["roblox_pkgs"] = detected
     save_config(cfg)
-    log("OK", f"Setup selesai! Paket terdeteksi: {', '.join(detected)}")
+    log("OK", f"Setup selesai! {len(detected)} paket terdeteksi: {', '.join(detected)}")
     input("\nTekan Enter untuk kembali ke menu...")
 
 
 def menu_open_only(cfg):
-    print(f"\n{C}--- [3] BUKA 3 ROBLOX (BUAT/LOGIN AKUN MANUAL) ---{W}")
-    pkgs = detect_roblox_packages() if len(cfg.get("roblox_pkgs", [])) < 3 else cfg["roblox_pkgs"]
-    if len(pkgs) < 3:
-        log("ERR", f"Baru terdeteksi {len(pkgs)} aplikasi. Jalankan Menu [2] terlebih dahulu.")
+    print(f"\n{C}--- [3] BUKA SEMUA ROBLOX (BUAT/LOGIN AKUN MANUAL) ---{W}")
+    pkgs = get_pkgs(cfg)
+    if not pkgs:
+        log("ERR", "Belum ada Roblox terdeteksi. Jalankan Menu [2] terlebih dahulu.")
         input("\nTekan Enter untuk kembali...")
         return
-
-    cfg["roblox_pkgs"] = pkgs
-    save_config(cfg)
 
     enable_freeform_mode()
     install_delta_scripts(cfg, pkgs)
 
     for idx, pkg in enumerate(pkgs):
-        log("INFO", f"Membuka Window {idx + 1} ({pkg}) - tunggu sampai siap...")
+        log("INFO", f"Membuka Window {idx + 1}/{len(pkgs)} ({pkg}) - tunggu sampai siap...")
         open_roblox(pkg, deep_link=None, force_restart=True)
         time.sleep(LAUNCH_DELAY)
 
-    log("OK", "Ketiga Roblox sudah dibuka. Silakan buat/login akun manual.")
+    log("OK", f"{len(pkgs)} Roblox sudah dibuka. Silakan buat/login akun manual.")
     input("\nTekan Enter untuk kembali ke menu...")
 
 
@@ -683,7 +696,7 @@ def menu_open_friend_profile(cfg):
         input("\nTekan Enter untuk kembali...")
         return
 
-    pkgs = cfg.get("roblox_pkgs") or detect_roblox_packages()
+    pkgs = get_pkgs(cfg)
     if not pkgs:
         log("ERR", "Aplikasi Roblox belum terdeteksi.")
         input("\nTekan Enter untuk kembali...")
@@ -754,7 +767,7 @@ def menu_set_webhook(cfg):
 
 def menu_install_delta(cfg):
     print(f"\n{C}--- [7] PASANG SCRIPT KE FOLDER DELTA ---{W}")
-    pkgs = cfg.get("roblox_pkgs") or detect_roblox_packages()
+    pkgs = get_pkgs(cfg)
     print(f"Script  : {', '.join(DELTA_SCRIPTS)}")
     print(f"Folder  : {cfg.get('delta_dir') or '(otomatis)'}")
     custom = input("Path folder Autoexecute [Enter = otomatis, '-' = reset ke otomatis]: ").strip()
@@ -773,7 +786,7 @@ def render_status_table(pkgs, counts, statuses, place_id, start_ts):
     uptime = int(time.time() - start_ts)
     mins, secs = divmod(uptime, 60)
     print(f"{C}============================================================{W}")
-    print(f"{G}        AUTO REJOIN ACTIVE  |  MAP: {place_id}  |  {mins:02d}m {secs:02d}s{W}")
+    print(f"{G}  AUTO REJOIN ACTIVE | {len(pkgs)} ROBLOX | MAP: {place_id} | {mins:02d}m {secs:02d}s{W}")
     print(f"{C}============================================================{W}")
     print("+--------+--------------------------+--------+-------------+")
     print("| Window | Package                  | Rejoin | Status      |")
@@ -782,19 +795,18 @@ def render_status_table(pkgs, counts, statuses, place_id, start_ts):
         short_pkg = (pkg[:22] + "..") if len(pkg) > 24 else pkg.ljust(24)
         st = statuses[i]
         st_color = G if st == "Running" else (Y if st in ("Rejoining", "Starting", "Joining") else R)
-        print(f"|   W{i+1}   | {short_pkg} |  {str(counts[i]).rjust(3)}x  | {st_color}{st.ljust(11)}{W} |")
+        print(f"|  W{str(i+1).ljust(3)} | {short_pkg} |  {str(counts[i]).rjust(3)}x  | {st_color}{st.ljust(11)}{W} |")
     print("+--------+--------------------------+--------+-------------+")
     print(f"{Y}Tekan CTRL + C untuk berhenti dan kembali ke menu utama.{W}\n")
 
 
 def menu_start_rejoin(cfg):
-    pkgs = detect_roblox_packages() if len(cfg.get("roblox_pkgs", [])) < 3 else cfg["roblox_pkgs"]
-    if len(pkgs) < 3:
-        log("ERR", "Aplikasi Roblox kurang dari 3. Jalankan Menu [2] terlebih dahulu.")
+    pkgs = get_pkgs(cfg)
+    if not pkgs:
+        log("ERR", "Belum ada Roblox terdeteksi. Jalankan Menu [2] terlebih dahulu.")
         input("\nTekan Enter untuk kembali...")
         return
 
-    cfg["roblox_pkgs"] = pkgs
     place_id = cfg.get("place_id", "")
     deep_link = cfg.get("deep_link", "")
     if not place_id or not deep_link:
@@ -812,9 +824,10 @@ def menu_start_rejoin(cfg):
     install_delta_scripts(cfg, pkgs)
     time.sleep(2)
 
-    counts = [0, 0, 0]
-    statuses = ["Starting", "Starting", "Starting"]
-    log_positions = [{}, {}, {}]
+    n = len(pkgs)
+    counts = [0] * n
+    statuses = ["Starting"] * n
+    log_positions = [{} for _ in range(n)]
     last_periodic_restart = time.time()
     restart_sec = cfg.get("restart_minutes", 0) * 60
     join_delay = get_join_delay(cfg)
@@ -892,30 +905,26 @@ def menu_start_rejoin(cfg):
 # === TAMPILAN MENU UTAMA ===
 def show_banner_and_menu(cfg):
     os.system("clear")
-    pkgs = detect_roblox_packages() if len(cfg.get("roblox_pkgs", [])) < 3 else cfg["roblox_pkgs"]
-    if len(pkgs) >= 3 and cfg.get("roblox_pkgs") != pkgs:
-        cfg["roblox_pkgs"] = pkgs
-        save_config(cfg)
+    pkgs = get_pkgs(cfg)
 
     map_display = cfg.get("place_id") or "Belum diatur"
     timer_display = f"{cfg.get('restart_minutes', 0)} Menit" if cfg.get("restart_minutes", 0) > 0 else "Mati"
     wh_display = "Aktif" if cfg.get("webhook_url") else "Mati"
 
     print(f"{C}=================================================={W}")
-    print(f"{G}       3-WINDOW CLOUD PHONE AUTO REJOIN CLI       {W}")
+    print(f"{G}      MULTI-WINDOW CLOUD PHONE AUTO REJOIN CLI     {W}")
     print(f"{C}=================================================={W}")
-    print(f" Roblox Terdeteksi : {G}{len(pkgs)}/3 APK{W}")
-    if pkgs:
-        for i, p in enumerate(pkgs, 1):
-            print(f"   - W{i}: {p}")
+    print(f" Roblox Terdeteksi : {G}{len(pkgs)} APK{W}")
+    for i, p in enumerate(pkgs, 1):
+        print(f"   - W{i}: {p}")
     print(f" Target Map ID     : {G}{map_display}{W}")
     print(f" Jeda Join         : {Y}{get_join_delay(cfg)} detik{W}")
     print(f" Auto-Restart      : {Y}{timer_display}{W}  |  Webhook: {Y}{wh_display}{W}")
     print(f" Script Delta      : {Y}{', '.join(n.replace('.lua', '') for n in DELTA_SCRIPTS)}{W}")
     print(f"{C}--------------------------------------------------{W}")
-    print(f"  {G}[1]{W} Start Auto Rejoin (3 Roblox + Tabel Status)")
-    print(f"  {G}[2]{W} Auto Download & Install (3 Roblox + Launcher)")
-    print(f"  {G}[3]{W} Buka 3 Roblox Saja (Buat/Login Akun)")
+    print(f"  {G}[1]{W} Start Auto Rejoin (Semua Roblox + Tabel Status)")
+    print(f"  {G}[2]{W} Auto Download & Install (Roblox + Launcher)")
+    print(f"  {G}[3]{W} Buka Semua Roblox (Buat/Login Akun)")
     print(f"  {G}[4]{W} Atur ID Map / Link Private Server")
     print(f"  {G}[5]{W} Konfigurasi Timer (Jeda Join & Auto-Restart)")
     print(f"  {G}[6]{W} Konfigurasi Discord Webhook")
@@ -933,7 +942,7 @@ def main():
     cfg = load_config()
     while True:
         show_banner_and_menu(cfg)
-        choice = input("\nPilih menu (1-8): ").strip()
+        choice = input("\nPilih menu (1-9): ").strip()
 
         if choice == "1":
             menu_start_rejoin(cfg)
