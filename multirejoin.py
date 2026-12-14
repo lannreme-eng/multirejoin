@@ -25,10 +25,10 @@ SETTLE_DELAY = 10         # tunggu aplikasi stabil (dipakai di Menu 3)
 DEFAULT_JOIN_DELAY = 60   # detik menunggu Roblox masuk map sebelum buka Roblox berikutnya
 
 # === SCRIPT YANG OTOMATIS DIMASUKKAN KE FOLDER AUTOEXECUTE DELTA ===
+# PENTING: baris baru di dalam string harus ditulis \n (jangan tekan Enter).
 DELTA_SCRIPTS = {
-    "AJJAN": 'loadstring(game:HttpGet("https://api.luarmor.net/files/v4/loaders/359e97f8618e9008afe5f496184ebb7c.lua"))()',
-    "TRACKSTAT": '_G.Config = {ApiKey = "KEY_24379aca2a96bee1b9d7f34ff80345c3"}
-loadstring(game:HttpGet("https://nomercy.cloud/trackstat.lua"))()',
+    "AJJAN.lua": 'loadstring(game:HttpGet("https://api.luarmor.net/files/v4/loaders/359e97f8618e9008afe5f496184ebb7c.lua"))()',
+    "TRACKSTAT.lua": '_G.Config = {ApiKey = "KEY_24379aca2a96bee1b9d7f34ff80345c3"}\nloadstring(game:HttpGet("https://nomercy.cloud/trackstat.lua"))()',
 }
 
 DISCONNECT_KEYWORDS = [
